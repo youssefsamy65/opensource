@@ -21,6 +21,7 @@ from xml.sax.handler import feature_external_ges
 import jwt
 import requests
 import yaml
+import ast
 from argon2 import PasswordHasher
 from django.contrib import messages
 from django.contrib.auth import authenticate, login
@@ -199,8 +200,9 @@ def insec_des(request):
 @dataclass
 class TestUser:
     admin: int = 0
-pickled_user = pickle.dumps(TestUser())
-encoded_user = base64.b64encode(pickled_user)
+# Use JSON for cookie data to avoid unsafe pickle deserialization
+default_user = {"admin": 0}
+encoded_user = base64.b64encode(json.dumps(default_user).encode('utf-8'))
 
 def insec_des_lab(request):
     if request.user.is_authenticated:
@@ -211,8 +213,13 @@ def insec_des_lab(request):
             response.set_cookie(key='token',value=token.decode('utf-8'))
         else:
             token = base64.b64decode(token)
-            admin = pickle.loads(token)
-            if admin.admin == 1:
+            try:
+                # Parse JSON from the cookie and validate expected schema
+                admin_obj = json.loads(token.decode('utf-8'))
+                admin_val = int(admin_obj.get('admin', 0))
+            except Exception:
+                admin_val = 0
+            if admin_val == 1:
                 response = render(request,'Lab/insec_des/insec_des_lab.html', {"message":"Welcome Admin, SECRETKEY:ADMIN123"})
                 return response
 
@@ -288,7 +295,8 @@ def auth_lab_signup(request):
             try:
                 rendered = render_to_string('Lab/AUTH/auth_success.html', {'username': obj.username,'userid':obj.userid,'name':obj.name,'err_msg':'Cookie Set'})
                 response = HttpResponse(rendered)
-                response.set_cookie('userid', obj.userid, max_age=31449600, samesite=None, secure=False)
+                # Set secure cookie attributes to mitigate cookie theft and CSRF risks
+                response.set_cookie('userid', obj.userid, max_age=31449600, samesite='Strict', secure=True, httponly=True)
                 print('Setting cookie successful')
                 return response
             except:
@@ -302,7 +310,8 @@ def auth_lab_login(request):
             obj = authLogin.objects.filter(userid=request.COOKIES['userid'])[0]
             rendered = render_to_string('Lab/AUTH/auth_success.html', {'username': obj.username,'userid':obj.userid,'name':obj.name, 'err_msg':'Login Successful'})
             response = HttpResponse(rendered)
-            response.set_cookie('userid', obj.userid, max_age=31449600, samesite=None, secure=False)
+            # Set secure cookie attributes
+            response.set_cookie('userid', obj.userid, max_age=31449600, samesite='Strict', secure=True, httponly=True)
             print('Login successful')
             return response
         except:
@@ -316,7 +325,8 @@ def auth_lab_login(request):
             try:
                 rendered = render_to_string('Lab/AUTH/auth_success.html', {'username': obj.username,'userid':obj.userid,'name':obj.name, 'err_msg':'Login Successful'})
                 response = HttpResponse(rendered)
-                response.set_cookie('userid', obj.userid, max_age=31449600, samesite=None, secure=False)
+                # Set secure cookie attributes
+                response.set_cookie('userid', obj.userid, max_age=31449600, samesite='Strict', secure=True, httponly=True)
                 print('Login successful')
                 return response
             except:
@@ -421,25 +431,23 @@ def cmd_lab(request):
             os=request.POST.get('os')
             print(os)
             if(os=='win'):
-                command="nslookup {}".format(domain)
+                args = ['nslookup', domain]
             else:
-                command = "dig {}".format(domain)
+                args = ['dig', domain]
             
             try:
-                # output=subprocess.check_output(command,shell=True,encoding="UTF-8")
+                # Use an argument list and shell=False to avoid command injection
                 process = subprocess.Popen(
-                    command,
-                    shell=True,
+                    args,
+                    shell=False,
                     stdout=subprocess.PIPE, 
                     stderr=subprocess.PIPE)
                 stdout, stderr = process.communicate()
                 data = stdout.decode('utf-8')
                 stderr = stderr.decode('utf-8')
-                # res = json.loads(data)
-                # print("Stdout\n" + data)
                 output = data + stderr
                 print(data + stderr)
-            except:
+            except Exception:
                 output = "Something went wrong"
                 return render(request,'Lab/CMD/cmd_lab.html',{"output":output})
             print(output)
@@ -457,8 +465,9 @@ def cmd_lab2(request):
             
             print(val)
             try:
-                output = eval(val)
-            except:
+                # Use ast.literal_eval to safely evaluate Python literals only (no code execution).
+                output = ast.literal_eval(val)
+            except Exception:
                 output = "Something went wrong"
                 return render(request,'Lab/CMD/cmd_lab2.html',{"output":output})
             print("Output = ", output)
@@ -557,7 +566,8 @@ def a9_lab(request):
             try :
                 file=request.FILES["file"]
                 try :
-                    data = yaml.load(file,yaml.Loader)
+                    # Use safe_load to prevent execution of arbitrary objects during YAML parsing
+                    data = yaml.safe_load(file)
                     
                     return render(request,"Lab/A9/a9_lab.html",{"data":data})
                 except:
@@ -585,7 +595,8 @@ def a9_lab2(request):
             img = img.convert("RGB")
             r,g,b  = img.split()
             # function_str = "convert(r+g, '1')"
-            output = ImageMath.eval(function_str,img = img, b=b, r=r, g=g)
+            # Do not evaluate untrusted expressions from users. Use a safe, predefined operation.
+            output = ImageMath.eval("r+g", img=img, b=b, r=r, g=g)
 
             # saving the image 
             buffered = BytesIO()
@@ -923,11 +934,18 @@ def ssrf_lab(request):
             file=request.POST["blog"]
             try :
                 dirname = os.path.dirname(__file__)
-                filename = os.path.join(dirname, file)
-                file = open(filename,"r")
-                data = file.read()
+                # Prevent directory traversal by using basename and simple pattern validation
+                safe_name = os.path.basename(file)
+                if not re.match(r'^[\w\-.]+$', safe_name):
+                    return render(request,"Lab/ssrf/ssrf_lab.html",{"blog": "No blog found"})
+                filename = os.path.join(dirname, safe_name)
+                # Ensure the resolved path remains within the expected directory
+                if not os.path.commonpath([dirname, os.path.abspath(filename)]) == os.path.abspath(dirname):
+                    return render(request,"Lab/ssrf/ssrf_lab.html",{"blog": "No blog found"})
+                with open(filename,"r") as f:
+                    data = f.read()
                 return render(request,"Lab/ssrf/ssrf_lab.html",{"blog":data})
-            except:
+            except Exception:
                 return render(request, "Lab/ssrf/ssrf_lab.html", {"blog": "No blog found"})
     else:
         return redirect('login')
@@ -1023,7 +1041,9 @@ def crypto_failure_lab(request):
             username = request.POST["username"]
             password = request.POST["password"]
             try:
-                password = md5(password.encode()).hexdigest()
+                # Replace insecure MD5 hashing with SHA-256 as a minimal improvement.
+                # For production use Argon2 or bcrypt and proper password verification.
+                password = hashlib.sha256(password.encode()).hexdigest()
                 user = CF_user.objects.filter(username=username,password=password).first()
                 return render(request,"Lab_2021/A2_Crypto_failur/crypto_failure_lab.html",{"user":user, "success":True,"failure":False})
             except Exception as e:
@@ -1183,7 +1203,8 @@ def auth_failure_lab3(request):
             session = AF_session_id.objects.get(session_id=cookie)
             if session :
                 return render(request,"Lab_2021/A7_auth_failure/lab3.html", {"username":session.user,"success":True})
-        except:
+        except (KeyError, AF_session_id.DoesNotExist):
+            # Expected errors when cookie is absent or session not found; continue to render the login form
             pass
         return render(request, "Lab_2021/A7_auth_failure/lab3.html")
     elif request.method == "POST":
@@ -1192,7 +1213,7 @@ def auth_failure_lab3(request):
             username = request.POST["username"]
             password = request.POST["password"]
             password = hashlib.sha256(password.encode()).hexdigest()
-        except:
+        except KeyError:
             response = render(request, "Lab_2021/A7_auth_failure/lab3.html")
             response.set_cookie("session_id", None)
             return response
